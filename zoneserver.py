@@ -31,6 +31,11 @@ PROTO_ERROR = 0x0FFF
 PROTO_CREATE_CHAR = 0xA001
 PROTO_DELETE_CHAR = 0xA002
 PROTO_CHAR_LOGIN = 0x1106
+PROTO_WORLD_LOGIN = 0x1107
+PROTO_MAP_CHANGE = 0x1110
+PROTO_PLAYER_WARP = 0x1111
+PROTO_MOVE_REQUEST = 0x1200
+PROTO_MOVE = 0x1202
 
 
 def pack_login_packet(command, payload=b""):
@@ -358,6 +363,12 @@ def check_data_health(logger, db_conn, map_data, data_dir):
             "Data health: %d map(s) have unknown spawn source: %s",
             len(unknown_spawns), unknown_spawns,
         )
+    missing_cells = [code for code in map_codes if not map_data[code].cells]
+    if missing_cells:
+        logger.error(
+            "Data health: %d map(s) have no cell data, players cannot walk there: %s",
+            len(missing_cells), missing_cells,
+        )
     if missing_spawn_files:
         logger.info(
             "Data health: %d map(s) have no .n_ndt spawn file: %s",
@@ -458,6 +469,10 @@ def _build_char_list_payload(rows):
         raw = str(row["name"]).encode("utf-8", errors="replace")[:0x15]
         payload[base:base + len(raw)] = raw
         payload[base + 0x15] = 1
+        state = _char_info_unpack(row["info"])
+        payload[base + 0x16] = state["career"]
+        payload[base + 0x17] = state["nation"]
+        struct.pack_into("<I", payload, base + 0x18, state["level"])
     return bytes(payload)
 
 
@@ -484,7 +499,7 @@ def _build_char_login_payload(name, player_id, map_code):
     struct.pack_into("<I", payload, 0, PROTO_CHAR_LOGIN)
     raw = name.encode("utf-8", errors="replace")[:0x15]
     payload[5:5 + len(raw)] = raw
-    struct.pack_into("<I", payload, 24, player_id & 0xFFFFFFFF)
+    struct.pack_into("<I", payload, 26, player_id & 0xFFFFFFFF)
     struct.pack_into("<H", payload, 32, map_code & 0xFFFF)
     return bytes(payload)
 
@@ -531,9 +546,12 @@ CHAR_INFO_SIZE = 0x64
 CHAR_INFO_OFF_NATION = 0x00
 CHAR_INFO_OFF_CAREER = 0x01
 CHAR_INFO_OFF_LEVEL = 0x02
+CHAR_INFO_OFF_STATS = 0x0A
+CHAR_INFO_OFF_HP = 0x18
 CHAR_INFO_OFF_MAP = 0x28
 CHAR_INFO_OFF_X = 0x29
 CHAR_INFO_OFF_Y = 0x2A
+CHAR_INFO_OFF_SKILLS = 0x2C
 
 # Item slot blobs from the original characters table: 10 equipment slots and
 # 60 inventory slots, each a 12-byte record (<code|flags, attr, sn>).
@@ -546,6 +564,67 @@ ITEM_RECORD_VALID_MASK = 0x3FFF
 WORLD_ITEM_ENTRY_SIZE = 20
 WORLD_INVENTORY_OFFSET = 0x10A
 WORLD_EQUIPMENT_OFFSET = 0x5BB
+
+# New character values from FUN_1400825a0.
+# Base stats are stored as five u16: strength, magic, dexterity, vitality, mana.
+CHAR_STATS_STRUCT = struct.Struct("<5H")
+CAREER_MAGE = 2
+CAREER_BASE_STATS = {
+    0: (34, 0, 20, 34, 24),  # warrior
+    1: (34, 0, 24, 29, 24),  # knight
+    CAREER_MAGE: (0, 30, 16, 24, 44),
+    3: (34, 0, 20, 29, 29),  # archer
+}
+DEFAULT_BASE_STATS = (15, 10, 12, 13, 10)
+NEW_CHAR_HP = 100
+NEW_CHAR_MP = 10
+# nation: (map, x, y)
+NATION_SPAWNS = {0: (1, 114, 135), 1: (7, 90, 80)}
+
+
+def _nation_spawn(nation):
+    return NATION_SPAWNS.get(nation, NATION_SPAWNS[0])
+
+
+def _new_char_info(base_blob, nation, career, level):
+    """Fill in the starting stats, HP/MP and position of a character."""
+    map_code, x, y = _nation_spawn(nation)
+    data = bytearray(_char_info_pack(
+        base_blob, nation=nation, career=career, level=level,
+        map_code=map_code, x=x, y=y,
+    ))
+    CHAR_STATS_STRUCT.pack_into(
+        data, CHAR_INFO_OFF_STATS,
+        *CAREER_BASE_STATS.get(career, DEFAULT_BASE_STATS),
+    )
+    struct.pack_into("<HH", data, CHAR_INFO_OFF_HP, NEW_CHAR_HP, NEW_CHAR_MP)
+    if career == CAREER_MAGE:
+        data[CHAR_INFO_OFF_SKILLS + 3] |= 0x80
+    return bytes(data)
+
+
+def _repair_char_info(blob, logger, name):
+    """Make a stored info blob safe to enter the world with.
+
+    Older versions of this server created characters without stats or HP and
+    on a monster spawn, so those get the values of a new character.
+    """
+    state = _char_info_unpack(blob)
+    if not any(CHAR_STATS_STRUCT.unpack_from(state["raw"], CHAR_INFO_OFF_STATS)):
+        logger.warning("Character %s has no stats, applying the starting values", name)
+        return _new_char_info(
+            state["raw"], state["nation"], state["career"], state["level"],
+        )
+    map_data = MAP_DATA.get(state["map_code"])
+    if map_data is None or not map_data.is_walkable(state["x"], state["y"]):
+        map_code, x, y = _nation_spawn(state["nation"])
+        logger.warning(
+            "Character %s has an invalid position (map=%d, pos=%d,%d), "
+            "moving to map=%d, pos=%d,%d",
+            name, state["map_code"], state["x"], state["y"], map_code, x, y,
+        )
+        return _char_info_pack(state["raw"], map_code=map_code, x=x, y=y)
+    return state["raw"]
 
 
 def _char_info_pack(base_blob, nation=None, career=None, level=None,
@@ -572,7 +651,7 @@ def _char_info_pack(base_blob, nation=None, career=None, level=None,
     return bytes(data)
 
 
-def _char_info_unpack(blob, default_map=0, default_x=0, default_y=0):
+def _char_info_unpack(blob):
     """Read level, map and position from a character info blob."""
     raw = bytes(blob) if blob else b""
     data = bytearray(raw[:CHAR_INFO_SIZE])
@@ -589,9 +668,7 @@ def _char_info_unpack(blob, default_map=0, default_x=0, default_y=0):
         x = data[CHAR_INFO_OFF_X]
         y = data[CHAR_INFO_OFF_Y]
     else:
-        map_code = default_map
-        x = default_x
-        y = default_y
+        map_code = x = y = 0
     return {
         "nation": nation,
         "career": career,
@@ -705,7 +782,7 @@ def _save_session_character(session):
 def _char_list(db_conn, db_lock, account):
     with db_lock:
         return db_conn.execute(
-            "SELECT name, slot, created_at, last_save FROM characters "
+            "SELECT name, slot, created_at, last_save, info FROM characters "
             "WHERE username = ? ORDER BY slot",
             (account,),
         ).fetchall()
@@ -743,12 +820,7 @@ def _char_create(db_conn, db_lock, account, name, career=0, nation=0):
         empty = b"\x00\x00\x00\x00"
         equipment = bytes(CHAR_EQUIPMENT_SIZE)
         inventory = bytes(CHAR_INVENTORY_SIZE)
-        map0 = MAP_DATA[0]
-        spawn_x, spawn_y = map0.spawn_x, map0.spawn_y
-        info = _char_info_pack(
-            b"", nation=nation, career=career, level=1,
-            map_code=0, x=spawn_x, y=spawn_y,
-        )
+        info = _new_char_info(b"", nation, career, 1)
         try:
             db_conn.execute(
                 "INSERT INTO characters (username, name, slot, created_at, last_save, "
@@ -801,6 +873,12 @@ MAP_HEADER_SIZE = 23
 MAP_NAME_SIZE = 20
 MAP_PORTAL_STRUCT = struct.Struct("<HBB2x")
 MAP_PORTAL_SIZE = MAP_PORTAL_STRUCT.size
+# After the portals: one u32 of flags per cell, 256 columns by 256 rows.
+MAP_WIDTH = 256
+MAP_CELLS_SIZE = MAP_WIDTH * MAP_WIDTH * 4
+CELL_WALKABLE = 0x01
+CELL_PORTAL_SHIFT = 11
+CELL_PORTAL_NONE = 0x0F
 MC_ENTRY_SIZE = 56
 # Key table for FUN_1402729e0 (256-byte string embedded in zoneserver).
 MC_ULL_KEY = (
@@ -813,7 +891,7 @@ MC_ULL_KEY = (
 
 class MapData:
     def __init__(self, map_code, name, spawn_x, spawn_y, spawn_z, spawns=None,
-                 spawn_source="unknown"):
+                 spawn_source="unknown", portals=(), cells=b""):
         self.map_code = map_code
         self.name = name
         self.spawn_x = spawn_x
@@ -822,6 +900,24 @@ class MapData:
         self.spawn_source = spawn_source
         # (monster_id, x, y, field4, field6) from the map's .n_ndt file.
         self.spawns = spawns if spawns is not None else []
+        # (destination map, x, y), referenced by index from the cell flags.
+        self.portals = portals
+        self.cells = cells
+
+    def _cell_flags(self, x, y):
+        if not self.cells:
+            return CELL_PORTAL_NONE << CELL_PORTAL_SHIFT
+        return struct.unpack_from("<I", self.cells, (y * MAP_WIDTH + x) * 4)[0]
+
+    def is_walkable(self, x, y):
+        return bool(self._cell_flags(x, y) & CELL_WALKABLE)
+
+    def portal_at(self, x, y):
+        """Return (destination map, x, y) of the portal on a cell, or None."""
+        index = (self._cell_flags(x, y) >> CELL_PORTAL_SHIFT) & 0x0F
+        if index == CELL_PORTAL_NONE or index >= len(self.portals):
+            return None
+        return self.portals[index]
 
 
 def _decode_map_name(raw, lang="en"):
@@ -873,23 +969,26 @@ def _load_mc_names(map_dir, lang="en"):
     return result
 
 
-def _read_map_header(path, lang="en"):
-    """Read a .map header and return (area_name, portal_records)."""
+def _read_map_file(path, lang="en"):
+    """Read a .map file and return (area_name, portal_records, cells)."""
     try:
         with open(path, "rb") as f:
             header = f.read(MAP_HEADER_SIZE)
             if len(header) < MAP_HEADER_SIZE:
-                return "", []
+                return "", [], b""
             data = f.read(header[22] * MAP_PORTAL_SIZE)
+            cells = f.read(MAP_CELLS_SIZE)
     except OSError:
-        return "", []
+        return "", [], b""
+    if len(cells) < MAP_CELLS_SIZE:
+        cells = b""
     raw_name = header[2:2 + MAP_NAME_SIZE].split(b"\x00", 1)[0]
     full_size = len(data) - len(data) % MAP_PORTAL_SIZE
     portals = [
         MAP_PORTAL_STRUCT.unpack_from(data, off)
         for off in range(0, full_size, MAP_PORTAL_SIZE)
     ]
-    return _decode_map_name(raw_name, lang), portals
+    return _decode_map_name(raw_name, lang), portals, cells
 
 
 def _load_map_spawns(map_dir, code):
@@ -919,14 +1018,14 @@ def _load_map_data(lang="en"):
     maps = []
     arrivals = {}
     for code, filename in map_files:
-        name, portals = _read_map_header(
+        name, portals, cells = _read_map_file(
             os.path.join(map_dir, filename), lang,
         )
-        maps.append((code, name or mc_names.get(code, "")))
+        maps.append((code, name or mc_names.get(code, ""), portals, cells))
         for dest, x, y in portals:
             arrivals.setdefault(dest, (x, y))
     result = {}
-    for code, name in maps:
+    for code, name, portals, cells in maps:
         spawns = _load_map_spawns(map_dir, code)
         if spawns:
             spawn_x, spawn_y = spawns[0][1], spawns[0][2]
@@ -939,6 +1038,7 @@ def _load_map_data(lang="en"):
             spawn_source = "unknown"
         result[code] = MapData(
             code, name, spawn_x, spawn_y, 0, spawns, spawn_source,
+            portals, cells,
         )
     return result
 
@@ -957,12 +1057,12 @@ class WorldState:
         self.career = career & 0xFF
         self.nation = nation & 0xFF
         self.exp = exp & 0xFFFFFFFF
-        map_data = MAP_DATA.get(map_code, MAP_DATA[0])
-        self.area_name = map_data.name
+        map_data = MAP_DATA.get(map_code)
+        self.area_name = map_data.name if map_data else ""
         if x is None:
-            x = map_data.spawn_x or 0
+            x = (map_data and map_data.spawn_x) or 0
         if y is None:
-            y = map_data.spawn_y or 0
+            y = (map_data and map_data.spawn_y) or 0
         self.x = x
         self.y = y
         self.z = z
@@ -980,6 +1080,12 @@ class WorldState:
             )
         self.equipment = _normalize_item_blob(equipment, CHAR_EQUIPMENT_SIZE)
         self.inventory = _normalize_item_blob(inventory, CHAR_INVENTORY_SIZE)
+
+    def move_to_map(self, map_code, x, y):
+        self.map_code = map_code
+        self.area_name = MAP_DATA[map_code].name
+        self.x = x
+        self.y = y
 
 
 class MainSession:
@@ -1004,6 +1110,8 @@ class MainSession:
         self.char_info = bytearray(CHAR_INFO_SIZE)
         self.char_loaded = False
         self.world = None
+        # Set after a map change notice until the client asks for its position.
+        self.changing_map = False
         self.equipment = bytearray(CHAR_EQUIPMENT_SIZE)
         self.inventory = bytearray(CHAR_INVENTORY_SIZE)
 
@@ -1113,15 +1221,17 @@ def _handle_char_login(session, plaintext):
     if not (1 <= len(name) <= 20):
         session.conn.sendall(_build_error_packet(1, "Invalid character name"))
         return
+    if session.world is not None:
+        # Store where the previous character stood before replacing it.
+        _save_session_character(session)
+        session.world = None
     row = _char_find(session.db_conn, session.db_lock, account, name)
     if row is None:
         session.conn.sendall(_build_error_packet(1, "Character not found"))
         return
     player_id = int(row["uid"])
-    map0 = MAP_DATA[0]
-    default_x, default_y = map0.spawn_x, map0.spawn_y
     state = _char_info_unpack(
-        row["info"], default_map=0, default_x=default_x, default_y=default_y,
+        _repair_char_info(row["info"], session.logger, name)
     )
     map_code = state["map_code"]
     session.player_id = player_id
@@ -1155,18 +1265,38 @@ def _handle_char_login(session, plaintext):
     )
 
 
+def _write_world_stats(payload, info, career):
+    """Write base and derived stats, HP and MP (FUN_14016c580, FUN_14016be40).
+
+    Bonuses from equipment, skills and levels above 160 are not included.
+    """
+    stats = CHAR_STATS_STRUCT.unpack_from(info, CHAR_INFO_OFF_STATS)
+    strength, magic, dexterity, vitality, mana = stats
+    hp, mp = struct.unpack_from("<HH", info, CHAR_INFO_OFF_HP)
+    max_hp = min(vitality * 4, 0xFFFF)
+    max_mp = min(mana * 4, 0xFFFF)
+    is_mage = career == CAREER_MAGE
+    CHAR_STATS_STRUCT.pack_into(payload, 0x008, *stats)
+    struct.pack_into("<II", payload, 0x012, vitality * 160, mana * 160)
+    # Nothing on this server can revive a character, so never enter with 0 HP.
+    struct.pack_into("<HH", payload, 0x01A, min(hp, max_hp) or max_hp, min(mp, max_mp))
+    struct.pack_into("<H", payload, 0x01E, 0 if is_mage else strength // 2)
+    struct.pack_into("<H", payload, 0x020, magic // 2 if is_mage else 0)
+    struct.pack_into("<H", payload, 0x022, dexterity // 2)
+    struct.pack_into("<HH", payload, 0x030, max_hp, max_mp)
+
+
 def _build_world_login_payload(world):
     """Build the original 0x1107 world login response (0x683 bytes)."""
     payload = bytearray(0x683)
-    struct.pack_into("<I", payload, 0x000, 0x1107)
+    struct.pack_into("<I", payload, 0x000, PROTO_WORLD_LOGIN)
     struct.pack_into("<H", payload, 0x004, 1)
     info = bytes(world.info)
     if len(info) < CHAR_INFO_SIZE:
         info = info.ljust(CHAR_INFO_SIZE, b"\x00")
     # Header fields copied from real persisted character info.
     struct.pack_into("<H", payload, 0x006, struct.unpack_from("<H", info, 0x08)[0])
-    struct.pack_into("<H", payload, 0x01A, struct.unpack_from("<H", info, 0x18)[0])
-    struct.pack_into("<H", payload, 0x01C, struct.unpack_from("<H", info, 0x1A)[0])
+    _write_world_stats(payload, info, world.career)
     name = world.name.encode("utf-8", errors="replace")[:0x15]
     payload[0x04E:0x04E + len(name)] = name
     payload[0x063] = world.career & 0xFF
@@ -1201,32 +1331,19 @@ def _handle_world_login(session, plaintext):
     if len(plaintext) < 0x1E:
         session.logger.error("WorldLogin packet too short")
         return
-    value = struct.unpack_from("<I", plaintext, 0x04)[0]
-    packet_map = struct.unpack_from("<H", plaintext, 0x1A)[0]
-    if packet_map == 0:
-        map_code = session.map_code
-    else:
-        map_code = packet_map
-    map_data = MAP_DATA.get(map_code, MAP_DATA[0])
-    if session.char_loaded and map_code == session.map_code:
-        x = session.char_x
-        y = session.char_y
-        z = session.char_z
-    else:
-        x = map_data.spawn_x or 0
-        y = map_data.spawn_y or 0
-        z = map_data.spawn_z
+    # The packet repeats the character name, but the client leaves the career
+    # and map fields uninitialised, so only the selected character counts.
+    if not session.char_loaded:
+        session.logger.error("WorldLogin without a selected character")
+        return
+    session.changing_map = False
     session.world = WorldState(
-        session.player_id or value, session.char_name, map_code,
-        level=session.level, x=x, y=y, z=z,
+        session.player_id, session.char_name, session.map_code,
+        level=session.level, x=session.char_x, y=session.char_y, z=session.char_z,
         career=session.career, nation=session.nation, exp=session.exp,
         info=session.char_info,
         equipment=session.equipment, inventory=session.inventory,
     )
-    session.map_code = map_code
-    session.char_x = x
-    session.char_y = y
-    session.char_z = z
     session.logger.info("WorldLogin: player=%s (id=%u) map=%s (%u) spawn=(%d,%d,%d)",
                         session.world.name, session.world.player_id,
                         session.world.area_name, session.world.map_code,
@@ -1245,6 +1362,88 @@ def _handle_world_login(session, plaintext):
     payload[10:10 + len(area)] = area
     player = session.world.name.encode("utf-8", errors="replace")[:12]
     payload[85:85 + len(player)] = player
+    session.conn.sendall(_wrap_proto_payload(bytes(payload)))
+
+
+def _read_move_target(session, plaintext, label):
+    """Return (x, y, allowed) for a move packet, or None if it must be dropped."""
+    if len(plaintext) < 0x0F:
+        session.logger.error("%s packet too short", label)
+        return None
+    if session.world is None:
+        session.logger.error("%s before world login", label)
+        return None
+    x, y = plaintext[7], plaintext[8]
+    map_data = MAP_DATA.get(session.world.map_code)
+    allowed = (
+        not session.changing_map
+        and map_data is not None
+        and map_data.is_walkable(x, y)
+    )
+    return x, y, allowed
+
+
+def _handle_move_request(session, plaintext):
+    """0x1200: the client asks to walk to a cell and waits for the answer.
+
+    With the allowed flag set it finds the path itself and reports each cell
+    it reaches with 0x1202. With the flag clear it stays where it is.
+    """
+    target = _read_move_target(session, plaintext, "MoveRequest")
+    if target is None:
+        return
+    x, y, allowed = target
+    session.logger.debug("MoveRequest: %s to (%d,%d) allowed=%s",
+                         session.world.name, x, y, allowed)
+    payload = bytearray(0x0D)
+    struct.pack_into("<I", payload, 0, PROTO_MOVE_REQUEST)
+    payload[4] = 1
+    payload[5] = 1 if allowed else 0
+    payload[8] = x
+    payload[9] = y
+    session.conn.sendall(_wrap_proto_payload(bytes(payload)))
+
+
+def _handle_move(session, plaintext):
+    """0x1202: the client reached a cell. There is no reply unless it is a portal."""
+    target = _read_move_target(session, plaintext, "Move")
+    if target is None:
+        return
+    x, y, allowed = target
+    world = session.world
+    if not allowed:
+        session.logger.warning("Move: %s to (%d,%d) on map %d rejected",
+                               world.name, x, y, world.map_code)
+        return
+    portal = MAP_DATA[world.map_code].portal_at(x, y)
+    if portal is None or portal[0] not in MAP_DATA:
+        world.x = x
+        world.y = y
+        return
+    session.logger.info("Portal: %s from map %d (%d,%d) to map %d (%d,%d)",
+                        world.name, world.map_code, x, y, *portal)
+    world.move_to_map(*portal)
+    # The client loads the new map and then asks for its position with 0x1111.
+    session.changing_map = True
+    payload = bytearray(0x0B)
+    struct.pack_into("<I", payload, 0, PROTO_MAP_CHANGE)
+    payload[9] = world.map_code
+    session.conn.sendall(_wrap_proto_payload(bytes(payload)))
+
+
+def _handle_player_warp(session, plaintext):
+    """0x1111: the client has loaded a new map and asks where it stands."""
+    if len(plaintext) < 0x0F:
+        session.logger.error("PlayerWarp packet too short")
+        return
+    if session.world is None:
+        session.logger.error("PlayerWarp before world login")
+        return
+    session.changing_map = False
+    payload = bytearray(9)
+    struct.pack_into("<I", payload, 0, PROTO_PLAYER_WARP)
+    payload[5] = session.world.x
+    payload[6] = session.world.y
     session.conn.sendall(_wrap_proto_payload(bytes(payload)))
 
 
@@ -1274,8 +1473,14 @@ def _handle_main_encrypted(session, body):
         _handle_delete_char(session, plaintext)
     elif proto == PROTO_CHAR_LOGIN:
         _handle_char_login(session, plaintext)
-    elif proto == 0x1107:
+    elif proto == PROTO_WORLD_LOGIN:
         _handle_world_login(session, plaintext)
+    elif proto == PROTO_MOVE_REQUEST:
+        _handle_move_request(session, plaintext)
+    elif proto == PROTO_MOVE:
+        _handle_move(session, plaintext)
+    elif proto == PROTO_PLAYER_WARP:
+        _handle_player_warp(session, plaintext)
     elif proto == 0x1900:
         _handle_player_option(session, plaintext)
     else:
