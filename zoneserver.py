@@ -489,11 +489,7 @@ CHAR_CREATE_EQUIP_OFFSET = 0x08
 
 
 def _write_char_list_equipment(payload, offset, equipment_blob):
-    """Write up to 10 x 16-byte preview entries (<id, code, attr, slot>).
-
-    Verified against A3-Returns.exe 0x008FDE69 (0x1105), 0x008FDFDC (0xA001),
-    and 0x00D3A0C0 (character select renderer).
-    """
+    """Write up to 10 x 16-byte preview entries (<id, code, attr, slot>)."""
     for index, (slot, record) in enumerate(
         _item_slots(equipment_blob, CHAR_EQUIPMENT_SLOTS)
     ):
@@ -633,11 +629,7 @@ CAREER_BASE_STATS = {
     CAREER_MAGE: (0, 30, 16, 24, 44),
     3: (34, 0, 20, 29, 29),  # archer
 }
-# Starter equipment per career: {slot_index: item_code}.
-# Item codes are (table_id << 10) | index from data/item/en/IT0_{1,2,3}.ull.
-# Client visual slots (A3-Returns.exe 0x892AE0..0x892E40):
-#   0=offhand/shield, 1=1H weapon/bow, 2=2H weapon/staff,
-#   3=helmet, 4=armor, 5=pants, 6=gloves, 7=boots.
+# Starter equipment per career: {slot: (table_id << 10) | index} (0=offhand, 1=1H, 2=2H, 3=helm, 4=armor, 5=pants, 6=gloves, 7=boots).
 CAREER_STARTER_EQUIP = {
     0: {  # warrior: Long Sword + Fenrir set
         2: 0x0400, 3: 0x0CD2, 4: 0x0CC8, 5: 0x0CCD, 6: 0x0CDC, 7: 0x0CD7,
@@ -663,6 +655,8 @@ def _starter_equipment(career):
             off = slot * ITEM_RECORD_SIZE
             struct.pack_into("<III", buf, off, code & ITEM_RECORD_VALID_MASK, 0, sn)
     return bytes(buf)
+
+
 DEFAULT_BASE_STATS = (15, 10, 12, 13, 10)
 NEW_CHAR_HP = 100
 NEW_CHAR_MP = 10
