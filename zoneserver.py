@@ -32,10 +32,41 @@ PROTO_CREATE_CHAR = 0xA001
 PROTO_DELETE_CHAR = 0xA002
 PROTO_CHAR_LOGIN = 0x1106
 PROTO_WORLD_LOGIN = 0x1107
+PROTO_LOGOUT = 0x1108
 PROTO_MAP_CHANGE = 0x1110
 PROTO_PLAYER_WARP = 0x1111
 PROTO_MOVE_REQUEST = 0x1200
 PROTO_MOVE = 0x1202
+PROTO_SKILL_TRAY = 0x1461
+PROTO_CHAT_FILTERS = 0x1803
+PROTO_FRIEND_LIST = 0x2331
+PROTO_FRIEND_STATUS = 0x2332
+
+SETTINGS_MAGIC = b"A3ST"
+SETTINGS_CHAT_FILTERS_SIZE = 6
+SETTINGS_SKILL_TRAY_SIZE = 12
+SETTINGS_BLOB_SIZE = 4 + SETTINGS_CHAT_FILTERS_SIZE + 1 + SETTINGS_SKILL_TRAY_SIZE
+
+
+def _unpack_settings(blob):
+    """Return (chat_filters_or_None, tray_page, skill_tray) from settings BLOB."""
+    raw = bytes(blob) if blob else b""
+    if len(raw) == SETTINGS_BLOB_SIZE and raw[:4] == SETTINGS_MAGIC:
+        chat_filters = raw[4:4 + SETTINGS_CHAT_FILTERS_SIZE]
+        tray_page = raw[4 + SETTINGS_CHAT_FILTERS_SIZE]
+        skill_tray = raw[5 + SETTINGS_CHAT_FILTERS_SIZE:SETTINGS_BLOB_SIZE]
+        return chat_filters, tray_page, skill_tray
+    return None, 0, bytes(SETTINGS_SKILL_TRAY_SIZE)
+
+
+def _pack_settings(chat_filters, tray_page, skill_tray):
+    cf = bytes(chat_filters or b"")[:SETTINGS_CHAT_FILTERS_SIZE].ljust(
+        SETTINGS_CHAT_FILTERS_SIZE, b"\x00",
+    )
+    st = bytes(skill_tray or b"")[:SETTINGS_SKILL_TRAY_SIZE].ljust(
+        SETTINGS_SKILL_TRAY_SIZE, b"\x00",
+    )
+    return SETTINGS_MAGIC + cf + bytes([tray_page & 0xFF]) + st
 
 
 def pack_login_packet(command, payload=b""):
@@ -452,6 +483,28 @@ def _build_error_packet(status, message):
     return _wrap_proto_payload(bytes(payload))
 
 
+CHAR_LIST_EQUIP_OFFSET = 0x1C
+CHAR_LIST_EQUIP_ENTRY_SIZE = 16
+CHAR_CREATE_EQUIP_OFFSET = 0x08
+
+
+def _write_char_list_equipment(payload, offset, equipment_blob):
+    """Write up to 10 x 16-byte preview entries (<id, code, attr, slot>).
+
+    Verified against A3-Returns.exe 0x008FDE69 (0x1105), 0x008FDFDC (0xA001),
+    and 0x00D3A0C0 (character select renderer).
+    """
+    for index, (slot, record) in enumerate(
+        _item_slots(equipment_blob, CHAR_EQUIPMENT_SLOTS)
+    ):
+        base = offset + index * CHAR_LIST_EQUIP_ENTRY_SIZE
+        code, attr, _sn = struct.unpack("<III", record)
+        struct.pack_into(
+            "<IIII", payload, base,
+            index + 1, code & ITEM_RECORD_VALID_MASK, attr, slot,
+        )
+
+
 def _build_char_list_payload(rows):
     payload = bytearray(0x3B5)
     struct.pack_into("<I", payload, 0, PROTO_LOGIN_RESPONSE)
@@ -473,13 +526,18 @@ def _build_char_list_payload(rows):
         payload[base + 0x16] = state["career"]
         payload[base + 0x17] = state["nation"]
         struct.pack_into("<I", payload, base + 0x18, state["level"])
+        _write_char_list_equipment(
+            payload, base + CHAR_LIST_EQUIP_OFFSET, row["equipment"],
+        )
     return bytes(payload)
 
 
-def _build_create_response_payload(name, career, nation):
+def _build_create_response_payload(name, career, nation, equipment=None):
     payload = bytearray(0xBF)
     struct.pack_into("<I", payload, 0, PROTO_CREATE_CHAR)
     payload[4] = nation & 0xFF
+    if equipment is not None:
+        _write_char_list_equipment(payload, CHAR_CREATE_EQUIP_OFFSET, equipment)
     raw = name.encode("utf-8", errors="replace")[:0x15]
     payload[0xA9:0xA9 + len(raw)] = raw
     payload[0xBE] = career & 0xFF
@@ -743,8 +801,8 @@ def _write_world_item_entries(payload, offset, slots, next_id):
 
 
 def _char_save(db_conn, db_lock, account, name, info_blob,
-               equipment_blob, inventory_blob):
-    """Persist a character's info, equipment and inventory blobs."""
+               equipment_blob, inventory_blob, settings_blob=None):
+    """Persist a character's info, equipment, inventory, and optional settings blobs."""
     if not account or not name:
         return False
     now = int(time.time())
@@ -752,12 +810,21 @@ def _char_save(db_conn, db_lock, account, name, info_blob,
     inventory = bytes(_normalize_item_blob(inventory_blob, CHAR_INVENTORY_SIZE))
     with db_lock:
         try:
-            cursor = db_conn.execute(
-                "UPDATE characters SET last_save = ?, info = ?, "
-                "equipment = ?, inventory = ? "
-                "WHERE username = ? AND name = ?",
-                (now, bytes(info_blob), equipment, inventory, account, name),
-            )
+            if settings_blob is not None:
+                cursor = db_conn.execute(
+                    "UPDATE characters SET last_save = ?, info = ?, "
+                    "equipment = ?, inventory = ?, settings = ? "
+                    "WHERE username = ? AND name = ?",
+                    (now, bytes(info_blob), equipment, inventory,
+                     bytes(settings_blob), account, name),
+                )
+            else:
+                cursor = db_conn.execute(
+                    "UPDATE characters SET last_save = ?, info = ?, "
+                    "equipment = ?, inventory = ? "
+                    "WHERE username = ? AND name = ?",
+                    (now, bytes(info_blob), equipment, inventory, account, name),
+                )
             db_conn.commit()
         except sqlite3.Error:
             db_conn.rollback()
@@ -787,10 +854,11 @@ def _save_session_character(session):
     )
     equipment = _normalize_item_blob(equipment, CHAR_EQUIPMENT_SIZE)
     inventory = _normalize_item_blob(inventory, CHAR_INVENTORY_SIZE)
+    settings_blob = bytes(session.settings) if session.settings else None
     if not _char_save(
         session.db_conn, session.db_lock,
         session.account, session.char_name, info,
-        bytes(equipment), bytes(inventory),
+        bytes(equipment), bytes(inventory), settings_blob=settings_blob,
     ):
         session.logger.error("Failed to save character: %s", session.char_name)
         return False
@@ -812,7 +880,7 @@ def _save_session_character(session):
 def _char_list(db_conn, db_lock, account):
     with db_lock:
         return db_conn.execute(
-            "SELECT name, slot, created_at, last_save, info FROM characters "
+            "SELECT name, slot, created_at, last_save, info, equipment FROM characters "
             "WHERE username = ? ORDER BY slot",
             (account,),
         ).fetchall()
@@ -893,7 +961,7 @@ def _char_delete(db_conn, db_lock, account, name):
 def _char_find(db_conn, db_lock, account, name):
     with db_lock:
         return db_conn.execute(
-            "SELECT uid, name, slot, info, equipment, inventory FROM characters "
+            "SELECT uid, name, slot, info, equipment, inventory, settings FROM characters "
             "WHERE username = ? AND name = ?",
             (account, name),
         ).fetchone()
@@ -1144,6 +1212,7 @@ class MainSession:
         self.changing_map = False
         self.equipment = bytearray(CHAR_EQUIPMENT_SIZE)
         self.inventory = bytearray(CHAR_INVENTORY_SIZE)
+        self.settings = bytearray()
 
 
 def _handle_main_login(session, body):
@@ -1201,7 +1270,9 @@ def _handle_create_char(session, plaintext):
         name, slot, career, nation,
     )
     session.conn.sendall(
-        _wrap_proto_payload(_build_create_response_payload(name, career, nation))
+        _wrap_proto_payload(_build_create_response_payload(
+            name, career, nation, equipment=_starter_equipment(career),
+        ))
     )
 
 
@@ -1281,6 +1352,7 @@ def _handle_char_login(session, plaintext):
     session.inventory = _normalize_item_blob(
         row["inventory"], CHAR_INVENTORY_SIZE,
     )
+    session.settings = bytearray(row["settings"] or b"")
     session.char_loaded = True
     session.logger.info(
         "Character login successful: %s (PlayerID: %d, Map: %d)",
@@ -1393,6 +1465,12 @@ def _handle_world_login(session, plaintext):
     player = session.world.name.encode("utf-8", errors="replace")[:12]
     payload[85:85 + len(player)] = player
     session.conn.sendall(_wrap_proto_payload(bytes(payload)))
+    chat_filters, _tray_page, _skill_tray = _unpack_settings(session.settings)
+    if chat_filters is not None:
+        cf_payload = bytearray(0x0F)
+        struct.pack_into("<I", cf_payload, 0, PROTO_CHAT_FILTERS)
+        cf_payload[9:15] = chat_filters
+        session.conn.sendall(_wrap_proto_payload(bytes(cf_payload)))
 
 
 def _read_move_target(session, plaintext, label):
@@ -1492,6 +1570,51 @@ def _handle_player_option(session, plaintext):
     session.conn.sendall(_wrap_proto_payload(bytes(payload)))
 
 
+def _handle_logout(session, _plaintext):
+    """0x1108: save character state, leave world, and acknowledge logout."""
+    char_name = session.char_name
+    if session.account and char_name:
+        _save_session_character(session)
+    session.player_id = 0
+    session.char_name = ""
+    session.world = None
+    session.char_loaded = False
+    session.changing_map = False
+    session.settings = bytearray()
+    payload = bytearray(6)
+    struct.pack_into("<I", payload, 0, PROTO_LOGOUT)
+    session.conn.sendall(_wrap_proto_payload(bytes(payload)))
+    session.logger.info("Logout acknowledged for character: %s", char_name or "(none)")
+
+
+def _handle_skill_tray(session, plaintext):
+    """0x1461: persist skill tray page (payload[6]) and 12-byte slots (payload[7:19])."""
+    if len(plaintext) < 19:
+        session.logger.debug("SkillTray packet too short (%d bytes)", len(plaintext))
+        return
+    chat_filters, _old_page, _old_tray = _unpack_settings(session.settings)
+    tray_page = plaintext[6]
+    skill_tray = bytes(plaintext[7:19])
+    session.settings = bytearray(_pack_settings(chat_filters, tray_page, skill_tray))
+    session.logger.debug("SkillTray saved: page=%d", tray_page)
+
+
+def _handle_chat_filters(session, plaintext):
+    """0x1803: persist 3 x u16 chat tab filter bitfields (payload[4:10])."""
+    if len(plaintext) < 10:
+        session.logger.debug("ChatFilters packet too short (%d bytes)", len(plaintext))
+        return
+    _old_cf, tray_page, skill_tray = _unpack_settings(session.settings)
+    chat_filters = bytes(plaintext[4:10])
+    session.settings = bytearray(_pack_settings(chat_filters, tray_page, skill_tray))
+    session.logger.debug("ChatFilters saved: %s", chat_filters.hex())
+
+
+def _handle_friend_stub(session, proto, plaintext):
+    """0x2331 / 0x2332: Friend/Social requests acknowledged quietly until implemented."""
+    session.logger.debug("Friend packet proto=%04X len=%d ignored", proto, len(plaintext))
+
+
 def _handle_main_encrypted(session, body):
     if len(body) < 4:
         return
@@ -1505,14 +1628,22 @@ def _handle_main_encrypted(session, body):
         _handle_char_login(session, plaintext)
     elif proto == PROTO_WORLD_LOGIN:
         _handle_world_login(session, plaintext)
+    elif proto == PROTO_LOGOUT:
+        _handle_logout(session, plaintext)
     elif proto == PROTO_MOVE_REQUEST:
         _handle_move_request(session, plaintext)
     elif proto == PROTO_MOVE:
         _handle_move(session, plaintext)
     elif proto == PROTO_PLAYER_WARP:
         _handle_player_warp(session, plaintext)
+    elif proto == PROTO_SKILL_TRAY:
+        _handle_skill_tray(session, plaintext)
+    elif proto == PROTO_CHAT_FILTERS:
+        _handle_chat_filters(session, plaintext)
     elif proto == 0x1900:
         _handle_player_option(session, plaintext)
+    elif proto in (PROTO_FRIEND_LIST, PROTO_FRIEND_STATUS):
+        _handle_friend_stub(session, proto, plaintext)
     else:
         session.logger.error("Unknown proto: %04X", proto)
 
