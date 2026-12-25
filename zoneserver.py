@@ -37,6 +37,8 @@ PROTO_MAP_CHANGE = 0x1110
 PROTO_PLAYER_WARP = 0x1111
 PROTO_MOVE_REQUEST = 0x1200
 PROTO_MOVE = 0x1202
+PROTO_NPC_SPAWN = 0x1300
+PROTO_NPC_CLICK = 0x1308
 PROTO_SKILL_TRAY = 0x1461
 PROTO_CHAT_FILTERS = 0x1803
 PROTO_FRIEND_LIST = 0x2331
@@ -1137,6 +1139,78 @@ def _load_map_data(lang="en"):
 
 MAP_DATA = _load_map_data("en")
 
+NPC_ENTRY_SIZE = 44
+NPC_ENTITY_ID_BASE = 0x10000000
+
+
+def _load_npc_data():
+    """Decrypt data/npc/NPC.ull and return {npc_id: raw_name_bytes}."""
+    path = os.path.join(os.path.dirname(__file__), "data", "npc", "NPC.ull")
+    try:
+        with open(path, "rb") as f:
+            raw = f.read()
+    except OSError:
+        return {}
+    if len(raw) < 4:
+        return {}
+    size = len(raw)
+    buf = bytearray(raw)
+    for pos in range(size - 1, 0, -1):
+        buf[pos] = raw[pos] ^ MC_ULL_KEY[raw[pos - 1]] ^ (size & 0xFF) ^ ((size - pos) & 0xFF)
+    count = struct.unpack_from("<I", buf, 0)[0]
+    max_count = (len(buf) - 4) // NPC_ENTRY_SIZE
+    result = {}
+    for index in range(min(count, max_count)):
+        off = 4 + index * NPC_ENTRY_SIZE
+        npc_id = struct.unpack_from("<I", buf, off)[0]
+        raw_name = bytes(buf[off + 4:off + 40]).split(b"\x00", 1)[0]
+        result[npc_id] = raw_name[:0x1E]
+    return result
+
+
+# Maps .n_ndt direction byte (1=N..8=NW clockwise) to 0x1300 dir value (dx + dy * 256).
+NPC_DIR_MAP = {
+    1: -256, 2: -255, 3: 1, 4: 257, 5: 256, 6: 255, 7: -1, 8: -257,
+}
+
+
+def _build_npc_spawn_payload(entity_id, npc_id, name_bytes, x, y, direction=0):
+    """Build 0x1300 NPC spawn payload (0x4D bytes; client spawns NPCs when id >= 600)."""
+    payload = bytearray(0x4D)
+    struct.pack_into("<I", payload, 0x00, PROTO_NPC_SPAWN)
+    payload[0x04] = 0xFF
+    struct.pack_into("<i", payload, 0x0B, direction)
+    struct.pack_into("<H", payload, 0x14, npc_id & 0xFFFF)
+    raw_name = bytes(name_bytes)[:0x1E]
+    payload[0x18:0x18 + len(raw_name)] = raw_name
+    struct.pack_into("<I", payload, 0x3D, entity_id & 0xFFFFFFFF)
+    struct.pack_into("<I", payload, 0x49, (x & 0xFF) | ((y & 0xFF) << 8))
+    return bytes(payload)
+
+
+def _send_map_npcs(session, map_code):
+    """Send 0x1300 spawn packets for all NPCs placed on map_code."""
+    map_data = MAP_DATA.get(map_code)
+    if map_data is None:
+        return
+    sent = 0
+    for idx, spawn in enumerate(map_data.spawns):
+        npc_id, x, y, _f4, f6 = spawn
+        name_bytes = NPC_DATA.get(npc_id)
+        if name_bytes is None:
+            continue
+        entity_id = NPC_ENTITY_ID_BASE + (map_code << 16) + idx
+        direction = NPC_DIR_MAP.get(f6 & 0xFF, 0)
+        session.conn.sendall(_wrap_proto_payload(
+            _build_npc_spawn_payload(entity_id, npc_id, name_bytes, x, y, direction),
+        ))
+        sent += 1
+    if sent:
+        session.logger.info("Sent %d NPCs for map %d", sent, map_code)
+
+
+NPC_DATA = _load_npc_data()
+
 
 class WorldState:
     def __init__(self, player_id, name, map_code, level=1, x=None, y=None, z=0,
@@ -1465,6 +1539,7 @@ def _handle_world_login(session, plaintext):
         struct.pack_into("<I", cf_payload, 0, PROTO_CHAT_FILTERS)
         cf_payload[9:15] = chat_filters
         session.conn.sendall(_wrap_proto_payload(bytes(cf_payload)))
+    _send_map_npcs(session, session.world.map_code)
 
 
 def _read_move_target(session, plaintext, label):
@@ -1547,6 +1622,7 @@ def _handle_player_warp(session, plaintext):
     payload[5] = session.world.x
     payload[6] = session.world.y
     session.conn.sendall(_wrap_proto_payload(bytes(payload)))
+    _send_map_npcs(session, session.world.map_code)
 
 
 def _handle_player_option(session, plaintext):
@@ -1609,6 +1685,18 @@ def _handle_friend_stub(session, proto, plaintext):
     session.logger.debug("Friend packet proto=%04X len=%d ignored", proto, len(plaintext))
 
 
+def _handle_npc_click(session, plaintext):
+    """0x1308: echo clicked npc_id so the client opens its NPC dialog."""
+    if len(plaintext) < 9:
+        return
+    npc_id = struct.unpack_from("<H", plaintext, 7)[0]
+    payload = bytearray(0x0F)
+    struct.pack_into("<I", payload, 0, PROTO_NPC_CLICK)
+    struct.pack_into("<H", payload, 7, npc_id)
+    session.conn.sendall(_wrap_proto_payload(bytes(payload)))
+    session.logger.info("NpcClick: npc_id=%d", npc_id)
+
+
 def _handle_main_encrypted(session, body):
     if len(body) < 4:
         return
@@ -1630,6 +1718,8 @@ def _handle_main_encrypted(session, body):
         _handle_move(session, plaintext)
     elif proto == PROTO_PLAYER_WARP:
         _handle_player_warp(session, plaintext)
+    elif proto == PROTO_NPC_CLICK:
+        _handle_npc_click(session, plaintext)
     elif proto == PROTO_SKILL_TRAY:
         _handle_skill_tray(session, plaintext)
     elif proto == PROTO_CHAT_FILTERS:
